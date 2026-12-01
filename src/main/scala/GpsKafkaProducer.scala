@@ -3,8 +3,39 @@ import org.apache.kafka.common.serialization.StringSerializer
 import sttp.client3._
 import java.util.Properties
 import io.github.cdimascio.dotenv.Dotenv
+import io.circe.Json
+import io.circe.parser.parse
+import java.time.Instant
+
 
 object GpsKafkaProducer {
+
+  private val SchemaVersion = 1
+  private val VehicleTypes = Set("BUS", "TRAM")
+
+  def buildSnapshot(
+                   vehicleType: String,
+                   vehiclesJson: String,
+                   ingestedAt: Instant
+                   ) : Either[String, String] =
+    for {
+      vehicles <- parse(vehiclesJson).left.map(_.message)
+      _ <- Either.cond(
+        VehicleTypes.contains(vehicleType),
+        (),
+        s"Unsupported vehicle type: $vehicleType"
+      )
+      _ <- Either.cond(
+        vehicles.isArray,
+        (),
+        "API payload must be a JSON array"
+      )
+    } yield Json.obj(
+      "schema_version" -> Json.fromInt(SchemaVersion),
+      "vehicle_type" -> Json.fromString(vehicleType),
+      "ingested_at" -> Json.fromString(ingestedAt.toString),
+      "vehicles" -> vehicles
+    ).noSpaces
 
   def main(args: Array[String]): Unit = {
 
@@ -64,9 +95,10 @@ object GpsKafkaProducer {
 
       } catch {
         case e: Exception =>
-          println(s"Exception: ${e.getMessage}")
+          println(s"Exception [${e.getClass.getName}]: ${e.getMessage}, cause: ${Option(e.getCause).map(_.getMessage).orNull}")
           Thread.sleep(5000)
       }
+
     }
   }
 }

@@ -1,6 +1,8 @@
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
+import redis.clients.jedis.Jedis
+import scala.jdk.CollectionConverters._
 
 object GpsStreamingProcessor {
 
@@ -16,7 +18,7 @@ object GpsStreamingProcessor {
     import spark.implicits._
 
     val distanceUdf = udf((lat1: Double, lon1: Double, lat2: Double, lon2: Double) => {
-      GeoUtils.haversine(lat1, lon1, lat2, lon2)
+      GeoUtils.geodesicDistance(lat1, lon1, lat2, lon2)
     })
 
     val stopsDF = spark.read.parquet("data/parquet/stops")
@@ -64,13 +66,60 @@ object GpsStreamingProcessor {
       )
       .drop("stop_lat", "stop_lon")
 
+    val redisHost = sys.env.getOrElse("REDIS_HOST", "localhost")
+    val redisPort = sys.env.getOrElse("REDIS_PORT", "6379").toInt
+    val ttlSeconds = 600 // 10 minutes
+
     val query = enrichedDF.writeStream
-      .outputMode("append")
-      .format("console")
-      .option("truncate", "false")
+      .outputMode("update")
+      .option("checkpointLocation", "data/checkpoints/redis_fleet_state")
+      .foreachBatch { (batchDF: DataFrame, batchId: Long) =>
+        if (!batchDF.isEmpty) {
+          batchDF.foreachPartition { rows: Iterator[org.apache.spark.sql.Row] =>
+            val jedis = new Jedis(redisHost, redisPort)
+            try {
+              val pipeline = jedis.pipelined()
+              var count = 0
+
+              rows.foreach { row =>
+                val line = Option(row.getAs[String]("line")).getOrElse("")
+                val vehicleNumber = Option(row.getAs[String]("vehicle_number")).getOrElse("")
+                val brigade = Option(row.getAs[String]("brigade")).getOrElse("")
+                val lat = Option(row.getAs[Any]("lat")).map(_.toString).getOrElse("")
+                val lon = Option(row.getAs[Any]("lon")).map(_.toString).getOrElse("")
+                val eventTime = Option(row.getAs[Any]("event_time")).map(_.toString).getOrElse("")
+                val stopName = Option(row.getAs[String]("stop_name")).getOrElse("")
+                val status = Option(row.getAs[String]("status")).getOrElse("IN_TRANSIT")
+
+                if (vehicleNumber.nonEmpty) {
+                  val key = s"vehicle:$vehicleNumber"
+                  val fields = Map(
+                    "line" -> line,
+                    "vehicle_number" -> vehicleNumber,
+                    "brigade" -> brigade,
+                    "lat" -> lat,
+                    "lon" -> lon,
+                    "event_time" -> eventTime,
+                    "stop_name" -> stopName,
+                    "status" -> status
+                  ).asJava
+
+                  pipeline.hset(key, fields)
+                  pipeline.expire(key, ttlSeconds)
+                  count += 1
+                }
+              }
+              if (count > 0) pipeline.sync()
+            } finally {
+              jedis.close()
+            }
+          }
+          println(s"[Batch $batchId] Redis updated.")
+          }
+        }
       .start()
 
-    println("Spark Structured Streaming uruchomiony. Oczekiwanie na dane z Kafki...")
+    println("Spark Structured Streaming loaded. Waiting for Kafka data...")
     query.awaitTermination()
   }
 }
