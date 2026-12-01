@@ -3,6 +3,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import redis.clients.jedis.Jedis
 import scala.jdk.CollectionConverters._
+import io.delta.sql.DeltaSparkSessionExtension
 
 object GpsStreamingProcessor {
 
@@ -12,6 +13,9 @@ object GpsStreamingProcessor {
       .appName("Warsaw Transit Analytics - GPS Streaming")
       .master("local[*]")
       .config("spark.sql.crossJoin.enabled", "true")
+      .config("spark.sql.shuffle.partitions", "8")
+      .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .getOrCreate()
 
     spark.sparkContext.setLogLevel("WARN")
@@ -55,12 +59,18 @@ object GpsStreamingProcessor {
         $"vehicle.Brigade".as("brigade"),
         $"vehicle.Lat".as("lat"),
         $"vehicle.Lon".as("lon"),
-        to_timestamp($"vehicle.Time", "yyyy-MM-dd HH:mm:ss").as("event_time")
+        to_timestamp(regexp_replace($"vehicle.Time", "T", " "), "yyyy-MM-dd HH:mm:ss").as("event_time")
       )
 
-    val enrichedDF = vehiclesDF.join(
-      broadcast(stopsDF),
-      distanceUdf($"lat", $"lon", $"stop_lat", $"stop_lon") < 50.0, "left")
+    val enrichedDF = vehiclesDF
+      .filter($"lat".isNotNull && $"lon".isNotNull)
+      .join(
+        broadcast(stopsDF),
+        abs($"lat" - $"stop_lat") < lit(0.001) &&
+          abs($"lon" - $"stop_lon") < lit(0.0015) &&
+          distanceUdf($"lat", $"lon", $"stop_lat", $"stop_lon") < lit(50.0),
+        "left"
+      )
       .withColumn(
         "status", when($"stop_name".isNotNull, lit("AT_STOP")).otherwise(lit("IN_TRANSIT"))
       )
@@ -70,10 +80,11 @@ object GpsStreamingProcessor {
     val redisPort = sys.env.getOrElse("REDIS_PORT", "6379").toInt
     val ttlSeconds = 600 // 10 minutes
 
-    val query = enrichedDF.writeStream
+    val redisQuery = enrichedDF.writeStream
       .outputMode("update")
       .option("checkpointLocation", "data/checkpoints/redis_fleet_state")
       .foreachBatch { (batchDF: DataFrame, batchId: Long) =>
+        val startNs = System.nanoTime()
         if (!batchDF.isEmpty) {
           batchDF.foreachPartition { rows: Iterator[org.apache.spark.sql.Row] =>
             val jedis = new Jedis(redisHost, redisPort)
@@ -114,12 +125,24 @@ object GpsStreamingProcessor {
               jedis.close()
             }
           }
-          println(s"[Batch $batchId] Redis updated.")
-          }
+          val elapsedMs = (System.nanoTime() - startNs) / 1e6
+          println(f"[Batch $batchId] Redis updated in $elapsedMs%.1f ms.")
         }
+      }
       .start()
 
-    println("Spark Structured Streaming loaded. Waiting for Kafka data...")
-    query.awaitTermination()
+    val lakehouseDF = enrichedDF
+      .withColumn("event_date", to_date($"event_time"))
+
+    val deltaQuery = lakehouseDF.writeStream
+      .format("delta")
+      .outputMode("append")
+      .partitionBy("event_date")
+      .option("path", "data/lakehouse/telemetry")
+      .option("checkpointLocation", "data/checkpoints/delta_telemetry")
+      .start()
+
+    println("Spark Structured Streaming loaded (Redis + Delta Lake). Waiting for Kafka data...")
+    spark.streams.awaitAnyTermination()
   }
 }
